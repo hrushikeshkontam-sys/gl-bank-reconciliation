@@ -1,0 +1,113 @@
+GL-TO-BANK RECONCILIATION — POWER QUERY IMPLEMENTATION
+Based on the supplied Finance Refactored transcript; adapted to GL_Bank_Reconciliation_Practice.xlsx.
+
+SETUP (Excel Desktop)
+1. Open a copy of GL_Bank_Reconciliation_Practice.xlsx. The source tables are GLLedger and BankStatement. Both are in this workbook.
+2. Data > Get Data > From Other Sources > Blank Query. Open Advanced Editor, replace its contents with the code for query 1 below, and rename the query exactly as indicated.
+3. Repeat for each query in order. Close & Load To > Only Create Connection for intermediate queries 1–5. Load Reconciliation_All, Control_Summary and Exceptions to separate worksheets. The Exceptions output is a read-only query result; keep manual investigation notes in a separate keyed table so refresh does not overwrite them.
+4. Refresh All after updating rows in the two source Excel tables. Keep reference values nonblank, currencies consistent (INR), and dates and amounts valid. The original data has no duplicate GL references; additional GL duplicates should be treated as a separate exception before using this simplified workflow with new data.
+
+QUERY 1: GL_Clean
+let
+    Source = Excel.CurrentWorkbook(){[Name="GLLedger"]}[Content],
+    Types = Table.TransformColumnTypes(Source, {{"Reference", type text}, {"Posting Date", type date}, {"Signed Amount", Currency.Type}}),
+    Clean = Table.TransformColumns(Types, {{"Reference", each Text.Upper(Text.Trim(_)), type text}}),
+    Selected = Table.SelectColumns(Clean, {"Reference", "Posting Date", "Signed Amount"}),
+    Renamed = Table.RenameColumns(Selected, {{"Posting Date", "GL Date"}, {"Signed Amount", "GL Amount"}})
+in
+    Renamed
+
+QUERY 2: Bank_Clean
+let
+    Source = Excel.CurrentWorkbook(){[Name="BankStatement"]}[Content],
+    Types = Table.TransformColumnTypes(Source, {{"Reference", type text}, {"Posting Date", type date}, {"Signed Amount", Currency.Type}}),
+    Clean = Table.TransformColumns(Types, {{"Reference", each Text.Upper(Text.Trim(_)), type text}}),
+    Selected = Table.SelectColumns(Clean, {"Reference", "Posting Date", "Signed Amount"}),
+    Renamed = Table.RenameColumns(Selected, {{"Posting Date", "Bank Date"}, {"Signed Amount", "Bank Amount"}})
+in
+    Renamed
+
+QUERY 3: Bank_Grouped
+let
+    Source = Bank_Clean,
+    Grouped = Table.Group(Source, {"Reference"}, {
+        {"Bank Count", each Table.RowCount(_), Int64.Type},
+        {"Bank Amount", each List.Sum([Bank Amount]), Currency.Type},
+        {"Bank Date", each List.Min([Bank Date]), type date}
+    })
+in
+    Grouped
+
+QUERY 4: Reconciliation_GL
+let
+    Source = GL_Clean,
+    Merged = Table.NestedJoin(Source, {"Reference"}, Bank_Grouped, {"Reference"}, "Bank", JoinKind.LeftOuter),
+    Expanded = Table.ExpandTableColumn(Merged, "Bank", {"Bank Count", "Bank Amount", "Bank Date"}),
+    Difference = Table.AddColumn(Expanded, "Amount Difference", each [GL Amount] - (if [Bank Amount] = null then 0 else [Bank Amount]), Currency.Type),
+    Status = Table.AddColumn(Difference, "Status", each
+        if [Bank Count] = null then "GL Only"
+        else if [Bank Count] > 1 then "Duplicate in Bank"
+        else if Number.Abs([Amount Difference]) > 0.01 then "Amount Mismatch"
+        else "Matched", type text),
+    Timing = Table.AddColumn(Status, "Posting Date Difference (Days)", each
+        if [Bank Date] = null or [GL Date] = null then null
+        else Duration.Days([Bank Date] - [GL Date]), Int64.Type)
+in
+    Timing
+
+QUERY 5: Bank_Only
+let
+    Source = Bank_Grouped,
+    Anti = Table.NestedJoin(Source, {"Reference"}, GL_Clean, {"Reference"}, "GL", JoinKind.LeftAnti),
+    Removed = Table.RemoveColumns(Anti, {"GL"}),
+    GLDate = Table.AddColumn(Removed, "GL Date", each null, type nullable date),
+    GLAmount = Table.AddColumn(GLDate, "GL Amount", each null, Currency.Type),
+    Difference = Table.AddColumn(GLAmount, "Amount Difference", each -[Bank Amount], Currency.Type),
+    Status = Table.AddColumn(Difference, "Status", each "Bank Only", type text),
+    Timing = Table.AddColumn(Status, "Posting Date Difference (Days)", each null, Int64.Type)
+in
+    Timing
+
+QUERY 6: Reconciliation_All
+let
+    Combined = Table.Combine({Reconciliation_GL, Bank_Only}),
+    Ordered = Table.ReorderColumns(Combined, {"Reference", "GL Date", "GL Amount", "Bank Date", "Bank Count", "Bank Amount", "Amount Difference", "Posting Date Difference (Days)", "Status"}),
+    Sorted = Table.Sort(Ordered, {{"Reference", Order.Ascending}})
+in
+    Sorted
+
+QUERY 7: Control_Summary
+let
+    Source = Reconciliation_All,
+    Summary = Table.Group(Source, {"Status"}, {
+        {"Count", each Table.RowCount(_), Int64.Type},
+        {"GL Total", each List.Sum(List.RemoveNulls([GL Amount])) ?? 0, Currency.Type},
+        {"Bank Total", each List.Sum(List.RemoveNulls([Bank Amount])) ?? 0, Currency.Type},
+        {"Net Difference", each List.Sum([Amount Difference]), Currency.Type}
+    }),
+    Sorted = Table.Sort(Summary, {{"Status", Order.Ascending}})
+in
+    Sorted
+
+QUERY 8: Exceptions
+let
+    Source = Reconciliation_All,
+    Filtered = Table.SelectRows(Source, each [Status] <> "Matched")
+in
+    Filtered
+
+EXPECTED CONTROL RESULTS (current synthetic dataset, independently checked outside Excel)
+Matched: 187 (including 143 with different posting dates)
+Amount Mismatch: 10
+Duplicate in Bank: 3
+GL Only: 12
+Bank Only: 4
+Total: 216
+Exceptions: 29
+GL minus Bank net movement: -36,002.99 INR
+
+NOTES
+- This follows the video's status priority and uses a 0.01 INR amount tolerance. Date differences are shown separately, not automatically classified as exceptions. Investigate unusual delays according to your review policy.
+- The missing-side amount is treated as zero only for calculating the control difference; the original null values remain visible. This allows the sum of the exception differences to tie to total GL movement minus bank movement.
+- Power Query flags exceptions; it does not approve corrections or post journal entries. Bank-only items may be valid fees or interest but still need review.
+- The M scripts are prepared for the actual workbook schema. Excel's native Power Query engine was not available here to execute or embed them; test all queries in Excel and verify the expected controls before using them.
